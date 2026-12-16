@@ -1,8 +1,105 @@
-// Words practice: the parts without a screen (sets, one round through a set, checking a typed word). Classic script + node tests.
+// Words practice: the parts without a screen (sets, one round through a set, marks/filters, checking a typed word). Classic script + node tests.
 (function (root) {
   "use strict";
   const SET = 25;
   const TAIL = 9;   // a last set smaller than this joins the one before it
+
+  const REASONS = [
+    { id: "stress", label: "Stress" },
+    { id: "vowel", label: "Vowel" },
+    { id: "consonant", label: "Consonant" },
+    { id: "ending", label: "Ending" },
+    { id: "whole", label: "Whole word" },
+    { id: "meaning", label: "Meaning" },
+  ];
+  const REASON_ORDER = REASONS.map((r) => r.id);
+  const REASON_LABEL = Object.fromEntries(REASONS.map((r) => [r.id, r.label]));
+
+  function normReasons(list) {
+    if (!Array.isArray(list)) return [];
+    const set = new Set(list);
+    return REASON_ORDER.filter((id) => set.has(id));
+  }
+
+  function cleanMarks(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (v === 1) out[k] = 1;
+      else if (Array.isArray(v)) out[k] = normReasons(v);
+    }
+    return out;
+  }
+
+  function markStatus(mark) {
+    if (mark === 1) return "done";
+    if (Array.isArray(mark)) return "notyet";
+    return "unchecked";
+  }
+
+  function matchesFilter(mark, status, reason = "all") {
+    const st = markStatus(mark);
+    if (status === "all") return true;
+    if (status === "unchecked") return st === "unchecked";
+    if (status === "notyet") {
+      if (st !== "notyet") return false;
+      if (!reason || reason === "all") return true;
+      if (reason === "untagged") return mark.length === 0;
+      return mark.includes(reason);
+    }
+    return true;
+  }
+
+  function filterIds(ids, keyOf, marks, status, reason = "all") {
+    if (status === "all") return ids.slice();
+    return ids.filter((id) => matchesFilter(marks[keyOf(id)], status, reason));
+  }
+
+  function countMarks(ids, keyOf, marks) {
+    const byReason = { untagged: 0 };
+    for (const r of REASON_ORDER) byReason[r] = 0;
+    let done = 0;
+    let notyet = 0;
+    let unchecked = 0;
+    for (const id of ids) {
+      const m = marks[keyOf(id)];
+      if (m === 1) done += 1;
+      else if (Array.isArray(m)) {
+        notyet += 1;
+        if (!m.length) byReason.untagged += 1;
+        else for (const r of m) if (r in byReason) byReason[r] += 1;
+      } else unchecked += 1;
+    }
+    return { total: ids.length, done, notyet, unchecked, byReason };
+  }
+
+  // Round 1 sets Done or Not yet. Round 2+ never clears Not yet on "Got it"; if "Not yet" has new reasons, updates them.
+  function applyMark(marks, key, got, reasons, round) {
+    const prevRaw = marks[key];
+    const prev = Array.isArray(prevRaw) ? prevRaw.slice() : prevRaw;
+    const clean = normReasons(reasons);
+    if (round > 1) {
+      if (got) return { marks, changed: false, prev };
+      if (Array.isArray(prevRaw) && !clean.length) return { marks, changed: false, prev };
+      const nextVal = clean;
+      if (Array.isArray(prevRaw) && prevRaw.length === nextVal.length && prevRaw.every((x, i) => x === nextVal[i])) {
+        return { marks, changed: false, prev };
+      }
+      return { marks: { ...marks, [key]: nextVal }, changed: true, prev };
+    }
+    const nextVal = got ? 1 : clean;
+    const same = (prevRaw === 1 && nextVal === 1) ||
+      (Array.isArray(prevRaw) && Array.isArray(nextVal) && prevRaw.length === nextVal.length && prevRaw.every((x, i) => x === nextVal[i]));
+    if (same) return { marks, changed: false, prev };
+    return { marks: { ...marks, [key]: nextVal }, changed: true, prev };
+  }
+
+  function restoreMark(marks, key, prev) {
+    const next = { ...marks };
+    if (prev === undefined) delete next[key];
+    else next[key] = Array.isArray(prev) ? prev.slice() : prev;
+    return next;
+  }
 
   // ids of one unit, in book order → sets of 25
   function setsOf(ids) {
@@ -18,10 +115,12 @@
 
   const now = (s) => (s.done ? null : s.q[s.i]);
 
-  function answer(s, got) {
+  function answer(s, got, meta) {
     if (s.done) return s;
     const id = s.q[s.i];
-    const past = s.past.concat({ q: s.q, i: s.i, again: s.again, round: s.round, first: s.first }).slice(-60);
+    const snap = { q: s.q, i: s.i, again: s.again, round: s.round, first: s.first };
+    if (meta !== undefined) snap.meta = meta;
+    const past = s.past.concat(snap).slice(-60);
     const again = got ? s.again : s.again.concat(id);
     const first = id in s.first ? s.first : { ...s.first, [id]: got ? 1 : 0 };
     const next = { ...s, past, again, first, i: s.i + 1 };
@@ -30,11 +129,13 @@
     return { ...next, q: again, i: 0, again: [], round: s.round + 1 };
   }
 
+  const lastMeta = (s) => (s.past.length ? (s.past[s.past.length - 1].meta ?? null) : null);
+
   // Back to the card before this one, as it was before it was answered
   function undo(s) {
     if (!s.past.length) return s;
-    const last = s.past[s.past.length - 1];
-    return { ...s, ...last, past: s.past.slice(0, -1), done: false };
+    const { q, i, again, round, first } = s.past[s.past.length - 1];
+    return { ...s, q, i, again, round, first, past: s.past.slice(0, -1), done: false };
   }
 
   // Hands-free: step through the set without answers
@@ -78,5 +179,9 @@
     return [...(list || [])].filter((v) => /^en\b/.test(lang(v))).sort((a, b) => score(a) - score(b) || String(a.name).localeCompare(String(b.name)));
   }
 
-  root.WordsCore = { SET, setsOf, start, now, answer, undo, step, missed, shuffle, norm, accepts, wordAt, rankVoices };
+  root.WordsCore = {
+    SET, REASONS, REASON_ORDER, REASON_LABEL,
+    normReasons, cleanMarks, markStatus, matchesFilter, filterIds, countMarks, applyMark, restoreMark,
+    setsOf, start, now, answer, lastMeta, undo, step, missed, shuffle, norm, accepts, wordAt, rankVoices,
+  };
 })(globalThis);

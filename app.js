@@ -1,5 +1,5 @@
-// Words practice on the phone: hear a sentence, catch the word, flip. No server, no account, no statistics:
-// the page only remembers which card you are on (localStorage "words.*").
+// Words practice on the phone: hear a sentence, catch the word, flip. No server, no account:
+// saves per-word progress ("words.marks") and the active session ("words.session") in localStorage.
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
@@ -13,6 +13,10 @@
     set: (k, v) => { try { localStorage.setItem("words." + k, JSON.stringify(v)); } catch { /* private mode: lasts until the page closes */ } },
   };
   const card = (id) => { const [w, ipa, pos, def, ex, long, form, vi, s] = CARDS[id]; return { w, ipa, pos, def, ex, long, form: form || w, vi, s }; };
+  const keyOf = (id) => CARDS[id][0].toLowerCase();
+  const validReason = (r) => r === "all" || r === "untagged" || C.REASON_ORDER.includes(r);
+  const reasonName = (r) => (r === "untagged" ? "Untagged" : C.REASON_LABEL[r] || r);
+  const formatReasons = (list) => (Array.isArray(list) && list.length ? list.map(reasonName).join(" · ") : "");
 
   // ---------- what the person chose ----------
   const MODES = {
@@ -24,6 +28,10 @@
   };
   let mode = MODES[store.get("mode", "listen")] ? store.get("mode", "listen") : "listen";
   let only = store.get("only", "new") === "all" ? "all" : "new";
+  let statusFilter = ["all", "unchecked", "notyet"].includes(store.get("status", "all")) ? store.get("status", "all") : "all";
+  let reasonFilter = validReason(store.get("reason", "all")) ? store.get("reason", "all") : "all";
+  let marks = C.cleanMarks(store.get("marks", {}));
+  const saveMarks = () => store.set("marks", marks);
   let viAll = store.get("vi", false);
   let size = store.get("size", 17);
   let gap = store.get("gap", 3);
@@ -33,9 +41,16 @@
   let voiceName = store.get("voice", read("dict.voice") || null);
 
   const byUnit = { all: UNITS.map(() => []), new: UNITS.map(() => []) };
-  CARDS.forEach((c, id) => { byUnit.all[c[10]].push(id); if (c[9]) byUnit.new[c[10]].push(id); });
+  const allIds = { all: [], new: [] };
+  CARDS.forEach((c, id) => {
+    byUnit.all[c[10]].push(id);
+    allIds.all.push(id);
+    if (c[9]) { byUnit.new[c[10]].push(id); allIds.new.push(id); }
+  });
   const setsIn = (unit, which = only) => C.setsOf(byUnit[which][unit]);
-  const total = (which) => byUnit[which].reduce((n, l) => n + l.length, 0);
+  const unitIds = (unit, which = only, status = "all", reason = "all") => C.filterIds(byUnit[which][unit], keyOf, marks, status, reason);
+  const scopeIds = (which = only, status = "all", reason = "all") => C.filterIds(allIds[which], keyOf, marks, status, reason);
+  const total = (which) => allIds[which].length;
 
   let toastTimer = 0;
   function toast(msg) {
@@ -149,13 +164,15 @@
   let touched = false;
   for (const t of ["pointerdown", "keydown"]) addEventListener(t, () => { touched = true; }, { capture: true, once: true });
 
-  // ---------- routes: #/ · #/W12 · #/W12/3. Back on the phone goes up one page. ----------
+  // ---------- routes: #/ · #/W12 · #/W12/3 · #/review · #/review/1. Back on the phone goes up one page. ----------
   const route = () => {
+    const rev = location.hash.match(/^#\/review(?:\/(\d+))?$/);
+    if (rev) return rev[1] === undefined ? { page: "review", hash: "#/review" } : { page: "studyReview", set: +rev[1] - 1, hash: location.hash };
     const m = location.hash.match(/^#\/(W\d\d)(?:\/(\d+))?$/);
     const unit = m ? UNITS.indexOf(m[1]) : -1;
     if (unit < 0) return { page: "home", hash: "#/" };
     if (m[2] === undefined) return { page: "unit", unit, hash: `#/${m[1]}` };
-    return { page: "study", unit, set: +m[2] - 1, hash: location.hash };
+    return { page: "studyUnit", unit, set: +m[2] - 1, hash: location.hash };
   };
   function go(hash) {
     history.pushState({ from: route().hash }, "", hash);
@@ -167,102 +184,290 @@
   }
   function up() {
     const r = route();
-    const parent = r.page === "study" ? "#/" + UNITS[r.unit] : "#/";
     const from = history.state && history.state.from;
-    if (from === parent || (from === "#/" && r.page === "study")) history.back();
+    if (r.page === "studyReview") {
+      if (from === "#/" || from === "#/review") { history.back(); return; }
+      history.replaceState({}, "", "#/");
+      render();
+      return;
+    }
+    const parent = r.page === "studyUnit" ? "#/" + UNITS[r.unit] : "#/";
+    if (from === parent || (from === "#/" && r.page === "studyUnit")) history.back();
     else { history.replaceState({}, "", parent); render(); }
   }
   addEventListener("popstate", render);
 
   const app = $("app");
+  let pendingQueue = null;
+  let pendingResume = false;
   function render() {
     stopAuto();
     Sound.stop();
     document.querySelectorAll("dialog[open]").forEach((d) => d.close());
     const r = route();
-    if (r.page === "study") { openSet(r.unit, r.set); return; }
+    if (r.page === "studyUnit") { openUnitSet(r.unit, r.set); return; }
+    if (r.page === "studyReview") { openReviewSet(r.set); return; }
     st = null;
-    if (r.page === "unit") unitPage(r.unit); else homePage();
+    pendingQueue = null;
+    pendingResume = false;
+    if (r.page === "unit") unitPage(r.unit);
+    else if (r.page === "review") reviewPage();
+    else homePage();
     scrollTo(0, 0);
   }
 
-  // ---------- home ----------
+  // ---------- home, unit, review ----------
   const modeBox = () => `<button type="button" class="big" data-a="modes"><span><small>How to study</small><b>${MODES[mode][0]}</b><small>${MODES[mode][1]}</small></span>${icon("down")}</button>`;
   const filterBox = () => `<div class="seg wide" role="group" aria-label="Which words">
       <button type="button" data-a="only" data-v="new" aria-pressed="${only === "new"}">New to me<br><small>${total("new").toLocaleString("en-US")} words</small></button>
       <button type="button" data-a="only" data-v="all" aria-pressed="${only === "all"}">All words<br><small>${total("all").toLocaleString("en-US")} words</small></button></div>`;
+  const statusBox = (c) => `<div class="seg wide status" role="group" aria-label="Progress filter">
+      <button type="button" data-a="status" data-v="all" aria-pressed="${statusFilter === "all"}">All<br><small>${c.total.toLocaleString("en-US")}</small></button>
+      <button type="button" data-a="status" data-v="unchecked" aria-pressed="${statusFilter === "unchecked"}">Unchecked<br><small>${c.unchecked.toLocaleString("en-US")}</small></button>
+      <button type="button" class="st-ny${c.notyet ? " has" : ""}" data-a="status" data-v="notyet" aria-pressed="${statusFilter === "notyet"}">Not yet<br><small>${c.notyet.toLocaleString("en-US")}</small></button></div>`;
+  function reasonBox(c) {
+    if (statusFilter !== "notyet" || (!c.notyet && reasonFilter === "all")) return "";
+    const chips = [{ id: "all", label: "All", n: c.notyet }];
+    for (const r of C.REASONS) if (c.byReason[r.id] > 0 || reasonFilter === r.id) chips.push({ id: r.id, label: r.label, n: c.byReason[r.id] });
+    if (c.byReason.untagged > 0 || reasonFilter === "untagged") chips.push({ id: "untagged", label: "Untagged", n: c.byReason.untagged });
+    return `<div class="chips" role="group" aria-label="Filter by reason">${chips.map((x) => `<button type="button" data-a="reason" data-v="${x.id}" aria-pressed="${reasonFilter === x.id}">${x.label} <small>${x.n}</small></button>`).join("")}</div>`;
+  }
   const gear = `<button type="button" class="bare" data-a="settings" aria-label="Settings">${icon("gear")}</button>`;
+  const validIds = (a) => Array.isArray(a) && a.length > 0 && a.every((id) => Number.isInteger(id) && id >= 0 && id < CARDS.length);
+  const sameCards = (a, b) => Array.isArray(a) && a.length === b.length && b.every((id) => a.includes(id));
+
   function resume() {
     const s = store.get("session", null);
-    if (!s || !UNITS[s.unit] || !["new", "all"].includes(s.only)) return null;
-    const ids = setsIn(s.unit, s.only)[s.set];
-    if (!ids || !s.s || !sameCards(s.s.ids, ids)) return null;
-    return s;
+    if (!s || !s.s || !["new", "all"].includes(s.only)) return null;
+    const kind = s.kind === "review" ? "review" : "unit";
+    const status = ["all", "unchecked", "notyet"].includes(s.status) ? s.status : "all";
+    const reason = validReason(s.reason) ? s.reason : "all";
+    if (kind === "unit") {
+      if (!UNITS[s.unit]) return null;
+      if (status === "all" && !s.retry) {
+        const ids = setsIn(s.unit, s.only)[s.set];
+        if (!ids || !sameCards(s.s.ids, ids)) return null;
+      } else if (!validIds(s.s.ids)) return null;
+    } else if (!validIds(s.s.ids)) return null;
+    const sets = Array.isArray(s.sets) && s.sets.every(validIds) ? s.sets : null;
+    return { ...s, kind, status, reason, retry: !!s.retry, sets };
   }
-  const sameCards = (a, b) => Array.isArray(a) && a.length === b.length && b.every((id) => a.includes(id));
+
+  function reviewTitle(info) {
+    if (info.status === "unchecked") return "Unchecked";
+    if (info.reason && info.reason !== "all") return `Not yet · ${reasonName(info.reason)}`;
+    return "Not yet";
+  }
+  function sessionLabel(s) {
+    if (s.kind === "review") return `${reviewTitle(s)} · set ${s.set + 1}${s.retry ? " (missed)" : ""}`;
+    const tag = s.status === "notyet" ? (s.reason !== "all" ? ` · ${reasonName(s.reason)}` : " · Not yet") : s.status === "unchecked" ? " · Unchecked" : "";
+    return `${UNITS[s.unit]}${tag} · set ${s.set + 1}${s.retry ? " (missed)" : ""}`;
+  }
 
   function homePage() {
     const s = resume();
-    const here = s ? s.unit : -1;
+    const here = s && s.kind === "unit" ? s.unit : -1;
     let cont = "";
     if (s) {
       const where = s.s.done ? "finished" : `card ${s.s.i + 1} of ${s.s.q.length}`;
-      cont = `<button type="button" class="big main" data-a="continue"><span><b>${s.s.done ? "Open the last set" : "Continue"}</b><small>${UNITS[s.unit]} · set ${s.set + 1} · ${where}</small></span>${icon("next")}</button>`;
+      cont = `<button type="button" class="big main" data-a="continue"><span><b>${s.s.done ? "Open the last set" : "Continue"}</b><small>${esc(sessionLabel(s))} · ${where}</small></span>${icon("next")}</button>`;
     }
+    const counts = C.countMarks(allIds[only], keyOf, marks);
+    if (statusFilter === "notyet" && reasonFilter !== "all" && counts.notyet === 0) {
+      reasonFilter = "all";
+      store.set("reason", "all");
+    }
+    let studyAll = "";
+    if (statusFilter === "notyet") {
+      const matching = scopeIds(only, "notyet", reasonFilter);
+      if (matching.length) {
+        const rSets = C.setsOf(matching);
+        const title = reasonFilter === "all" ? "Study all Not yet" : `Study all · ${reasonName(reasonFilter)}`;
+        const sub = `${matching.length.toLocaleString("en-US")} ${matching.length === 1 ? "word" : "words"} · ${rSets.length} ${rSets.length === 1 ? "set" : "sets"}`;
+        studyAll = `<button type="button" class="big ny-main" data-a="studyall"><span><b>${esc(title)}</b><small>${sub}</small></span>${icon("next")}</button>${rSets.length > 1 ? `<button type="button" class="link pickset" data-a="reviewlist">Pick a set (${rSets.length} sets)</button>` : ""}`;
+      }
+    }
+    const unitButtons = UNITS.map((u, i) => {
+      const base = byUnit[only][i];
+      if (!base.length) return "";
+      if (statusFilter === "all") {
+        const c = C.countMarks(base, keyOf, marks);
+        const cls = [i === here ? "here" : "", c.notyet ? "has-ny" : c.done === c.total ? "all-done" : ""].filter(Boolean).join(" ");
+        const sub = c.done || c.notyet
+          ? `<small>${c.done}/${c.total}${c.notyet ? ` <b class="ny-n">·${c.notyet}</b>` : ""}</small>`
+          : `<small>${c.total}</small>`;
+        return `<button type="button" data-a="unit" data-v="${i}"${cls ? ` class="${cls}"` : ""}><b>${u}</b>${sub}</button>`;
+      }
+      const list = unitIds(i, only, statusFilter, reasonFilter);
+      if (!list.length) return "";
+      const cls = [i === here ? "here" : "", statusFilter === "notyet" ? "has-ny" : ""].filter(Boolean).join(" ");
+      return `<button type="button" data-a="unit" data-v="${i}"${cls ? ` class="${cls}"` : ""}><b>${u}</b><small${statusFilter === "notyet" ? ' class="ny-n"' : ""}>${list.length}</small></button>`;
+    }).join("");
+    const emptyMsg = statusFilter === "notyet"
+      ? (counts.notyet
+        ? `<p class="soft empty">No words match “${esc(reasonName(reasonFilter))}” here. Tap <b>All</b> above to see all ${counts.notyet} Not yet words.</p>`
+        : `<p class="soft empty">No words marked “Not yet” in ${only === "new" ? "New to me" : "All words"} yet.</p>`)
+      : `<p class="soft empty">Every word in ${only === "new" ? "New to me" : "All words"} has already been checked.</p>`;
     app.innerHTML = `<div class="page"><div class="top"><h1>Words</h1>${gear}</div>
-      <div class="stack">${cont}${modeBox()}${filterBox()}</div>
-      <div class="units">${UNITS.map((u, i) => (byUnit[only][i].length ? `<button type="button" data-a="unit" data-v="${i}"${i === here ? ' class="here"' : ""}><b>${u}</b><small>${byUnit[only][i].length}</small></button>` : "")).join("")}</div></div>`;
+      <div class="stack">${cont}${modeBox()}${filterBox()}${statusBox(counts)}${reasonBox(counts)}${studyAll}</div>
+      ${unitButtons ? `<div class="units">${unitButtons}</div>` : emptyMsg}</div>`;
   }
 
   // ---------- one unit: its sets ----------
   function unitPage(unit) {
     const s = resume();
-    const sets = setsIn(unit);
+    const base = byUnit[only][unit];
+    const counts = C.countMarks(base, keyOf, marks);
+    const filtered = unitIds(unit, only, statusFilter, reasonFilter);
+    const sets = C.setsOf(filtered);
     let at = 0;
     const rows = sets.map((ids, k) => {
       const first = at + 1;
       at += ids.length;
-      const here = s && s.unit === unit && s.set === k && s.only === only;
-      const tag = here ? `<span class="tag">${s.s.done ? "finished" : `card ${s.s.i + 1}`}</span>` : "";
-      return `<button type="button" data-a="set" data-v="${k}"><span>Set ${k + 1} <span class="soft">· ${first}–${at}</span><small>${ids.slice(0, 5).map((id) => esc(CARDS[id][0])).join(", ")}…</small></span>${tag}${icon("next")}</button>`;
+      const c = C.countMarks(ids, keyOf, marks);
+      const here = s && s.kind === "unit" && s.unit === unit && s.set === k && s.only === only && s.status === statusFilter && !s.retry && (statusFilter !== "notyet" || s.reason === reasonFilter);
+      const tags = [];
+      if (here) tags.push(`<span class="tag">${s.s.done ? "finished" : `card ${s.s.i + 1}`}</span>`);
+      if (statusFilter === "all") {
+        if (c.notyet) tags.push(`<span class="tag ny">${c.notyet} not yet</span>`);
+        else if (c.done === c.total && c.total) tags.push(`<span class="tag ok">${c.done}/${c.total}</span>`);
+        else if (c.done) tags.push(`<span class="tag muted">${c.done}/${c.total}</span>`);
+      } else if (statusFilter === "notyet") {
+        tags.push(`<span class="tag ny">${ids.length} not yet</span>`);
+      }
+      const cls = statusFilter === "all" && c.done === c.total && c.total && !c.notyet ? ' class="set-done"' : "";
+      return `<button type="button" data-a="set" data-v="${k}"${cls}><span>Set ${k + 1} <span class="soft">· ${first}–${at}</span><small>${ids.slice(0, 5).map((id) => esc(CARDS[id][0])).join(", ")}${ids.length > 5 ? "…" : ""}</small></span><span class="tags-r">${tags.join("")}</span>${icon("next")}</button>`;
     }).join("");
+    let empty = `Every word in ${UNITS[unit]} is already on your known list. Choose “All words” to study them.`;
+    if (base.length) {
+      if (statusFilter === "notyet") empty = counts.notyet ? `No words match “${reasonName(reasonFilter)}” in ${UNITS[unit]}.` : `No words marked “Not yet” in ${UNITS[unit]}.`;
+      else if (statusFilter === "unchecked") empty = `Every word in ${UNITS[unit]} has been checked.`;
+    }
     app.innerHTML = `<div class="page"><div class="top"><button type="button" class="bare" data-a="up" aria-label="All units">${icon("back")}</button><h1>${UNITS[unit]}</h1>${gear}</div>
-      <div class="stack">${modeBox()}${filterBox()}</div>
-      <div class="sets">${rows || `<p class="soft">Every word in ${UNITS[unit]} is already on your known list. Choose “All words” to study them.</p>`}</div></div>`;
+      <div class="stack">${modeBox()}${filterBox()}${statusBox(counts)}${reasonBox(counts)}</div>
+      <div class="sets">${rows || `<p class="soft empty">${esc(empty)}</p>`}</div></div>`;
+  }
+
+  // ---------- global review sets (#/review) ----------
+  function reviewPage() {
+    const s = resume();
+    statusFilter = "notyet";
+    store.set("status", "notyet");
+    const counts = C.countMarks(allIds[only], keyOf, marks);
+    const matching = scopeIds(only, "notyet", reasonFilter);
+    const sets = C.setsOf(matching);
+    let at = 0;
+    const rows = sets.map((ids, k) => {
+      const first = at + 1;
+      at += ids.length;
+      const uFirst = UNITS[CARDS[ids[0]][10]];
+      const uLast = UNITS[CARDS[ids[ids.length - 1]][10]];
+      const range = uFirst === uLast ? uFirst : `${uFirst}–${uLast}`;
+      const here = s && s.kind === "review" && s.set === k && s.only === only && s.reason === reasonFilter;
+      const tag = here ? `<span class="tag">${s.s.done ? "finished" : `card ${s.s.i + 1}`}</span>` : "";
+      return `<button type="button" data-a="rset" data-v="${k}"><span>Set ${k + 1} <span class="soft">· ${first}–${at} · ${range}</span><small>${ids.slice(0, 5).map((id) => esc(CARDS[id][0])).join(", ")}${ids.length > 5 ? "…" : ""}</small></span><span class="tags-r">${tag}</span>${icon("next")}</button>`;
+    }).join("");
+    const heading = reasonFilter === "all" ? "Not yet" : `Not yet · ${reasonName(reasonFilter)}`;
+    app.innerHTML = `<div class="page"><div class="top"><button type="button" class="bare" data-a="up" aria-label="Home">${icon("back")}</button><h1>${esc(heading)}</h1>${gear}</div>
+      <div class="stack">${modeBox()}${filterBox()}${reasonBox(counts)}</div>
+      <div class="sets">${rows || `<p class="soft empty">No words marked “Not yet” match this filter.</p>`}</div></div>`;
   }
 
   // ---------- study ----------
-  let st = null;   // { unit, set, only, s, side, … } for the card on screen
-  function openSet(unit, set) {
-    const ids = setsIn(unit)[set];
-    if (!ids) { history.replaceState({}, "", "#/" + UNITS[unit]); render(); return; }
-    const old = resume();
-    const same = old && old.unit === unit && old.set === set && old.only === only && !(mode === "auto" && old.s.done);
-    st = { unit, set, only, s: same ? old.s : C.start(ids), side: "front" };
-    if (st.s.end) st.s = { ...st.s, end: false };
-    app.innerHTML = `<div class="study"><div class="top"><button type="button" class="bare" data-a="up" aria-label="Back to the sets">${icon("back")}</button>
+  let st = null;   // { kind, unit, set, only, status, reason, sets, retry, s, side, picked, … }
+  function mountStudy() {
+    app.innerHTML = `<div class="study"><div class="top"><button type="button" class="bare" data-a="up" aria-label="Back">${icon("back")}</button>
       <div class="count" id="count"></div>
       <button type="button" class="bare" id="undo" data-a="undo" aria-label="Previous card">${icon("undo")}</button>
       <button type="button" class="rate" data-a="settings" aria-label="Speed and settings" id="rateChip"></button></div>
       <div class="bar"><i id="bar"></i></div>
       <button type="button" class="modebtn" data-a="modes" id="modeBtn"></button>
-      <div id="face" class="face"></div><div id="acts" class="acts"></div></div>`;
+      <div id="face" class="face"></div><div id="tags" class="tags" hidden></div><div id="acts" class="acts"></div></div>`;
     showChips();
     newCard();
     if (mode === "auto" && touched) playAuto();
   }
+
+  function openUnitSet(unit, set) {
+    const q = pendingQueue && pendingQueue.kind === "unit" && pendingQueue.unit === unit ? pendingQueue : null;
+    const forceResume = pendingResume;
+    pendingQueue = null;
+    pendingResume = false;
+    const old = resume();
+    if (q) {
+      const ids = q.sets[set];
+      if (!ids) { history.replaceState({}, "", "#/" + UNITS[unit]); render(); return; }
+      st = { kind: "unit", unit, set, only: q.only, status: q.status, reason: q.reason, sets: q.sets, retry: false, s: C.start(ids), side: "front", picked: [] };
+    } else if (forceResume && old && old.kind === "unit" && old.unit === unit && old.set === set) {
+      st = { kind: "unit", unit, set, only: old.only, status: old.status, reason: old.reason, sets: old.sets, retry: old.retry, s: (mode === "auto" && old.s.done) ? C.start(old.s.ids) : old.s, side: "front", picked: [] };
+    } else if (statusFilter === "all") {
+      const ids = setsIn(unit)[set];
+      if (!ids) { history.replaceState({}, "", "#/" + UNITS[unit]); render(); return; }
+      const same = old && old.kind === "unit" && old.unit === unit && old.set === set && old.only === only && old.status === "all" && !old.retry && !(mode === "auto" && old.s.done);
+      st = { kind: "unit", unit, set, only, status: "all", reason: "all", sets: null, retry: false, s: same ? old.s : C.start(ids), side: "front", picked: [] };
+    } else {
+      const same = old && old.kind === "unit" && old.unit === unit && old.set === set && old.only === only && old.status === statusFilter && (statusFilter !== "notyet" || old.reason === reasonFilter) && !(mode === "auto" && old.s.done);
+      if (same) {
+        st = { kind: "unit", unit, set, only: old.only, status: old.status, reason: old.reason, sets: old.sets, retry: old.retry, s: old.s, side: "front", picked: [] };
+      } else {
+        const sets = C.setsOf(unitIds(unit, only, statusFilter, reasonFilter));
+        const ids = sets[set];
+        if (!ids) { history.replaceState({}, "", "#/" + UNITS[unit]); render(); return; }
+        st = { kind: "unit", unit, set, only, status: statusFilter, reason: reasonFilter, sets, retry: false, s: C.start(ids), side: "front", picked: [] };
+      }
+    }
+    if (st.s.end) st.s = { ...st.s, end: false };
+    mountStudy();
+  }
+
+  function openReviewSet(set) {
+    const q = pendingQueue && pendingQueue.kind === "review" ? pendingQueue : null;
+    const forceResume = pendingResume;
+    pendingQueue = null;
+    pendingResume = false;
+    const old = resume();
+    if (q) {
+      const ids = q.sets[set];
+      if (!ids) { history.replaceState({}, "", "#/"); render(); return; }
+      st = { kind: "review", unit: -1, set, only: q.only, status: q.status, reason: q.reason, sets: q.sets, retry: false, s: C.start(ids), side: "front", picked: [] };
+    } else if ((forceResume || (old && old.kind === "review" && old.set === set)) && old && old.kind === "review" && old.set === set) {
+      st = { kind: "review", unit: -1, set, only: old.only, status: old.status, reason: old.reason, sets: old.sets, retry: old.retry, s: (mode === "auto" && old.s.done) ? C.start(old.s.ids) : old.s, side: "front", picked: [] };
+    } else {
+      const sets = C.setsOf(scopeIds(only, "notyet", reasonFilter));
+      const ids = sets[set];
+      if (!ids) { history.replaceState({}, "", "#/"); render(); return; }
+      st = { kind: "review", unit: -1, set, only, status: "notyet", reason: reasonFilter, sets, retry: false, s: C.start(ids), side: "front", picked: [] };
+    }
+    if (st.s.end) st.s = { ...st.s, end: false };
+    mountStudy();
+  }
+
   function showChips() {
     if ($("rateChip")) $("rateChip").textContent = rate.toFixed(1) + "×";
     if ($("modeBtn")) $("modeBtn").innerHTML = MODES[mode][0] + icon("down");
   }
   function save() {
-    if (st) store.set("session", { unit: st.unit, set: st.set, only: st.only, s: { ...st.s, past: st.s.past.slice(-8) } });
+    if (!st) return;
+    const payload = {
+      kind: st.kind,
+      unit: st.unit,
+      set: st.set,
+      only: st.only,
+      status: st.status,
+      reason: st.reason,
+      retry: !!st.retry,
+      s: { ...st.s, past: st.s.past.slice(-8) },
+    };
+    if (st.sets) payload.sets = st.sets;
+    store.set("session", payload);
   }
 
   function newCard() {
     save();
     if (st.s.done) { doneView(); return; }
-    Object.assign(st, { id: C.now(st.s), side: "front", hint: false, vi: false, typed: null, ok: null, start: !touched });
+    const id = C.now(st.s);
+    const prevMark = marks[keyOf(id)];
+    Object.assign(st, { id, side: "front", hint: false, vi: false, typed: null, ok: null, start: !touched, picked: Array.isArray(prevMark) ? prevMark.slice() : [] });
     const q = st.s.q;
     for (const k of [st.s.i + 1, 0]) if (q[k] !== undefined) { wordFile(st.id).then(() => wordFile(q[k])); break; }   // the next word is ready before it is needed
     draw();
@@ -308,10 +513,19 @@
     if (r !== "stopped" && st && st.id === id && markNow === what) mark(null);
   }
 
+  function notYetLabel() {
+    if (!st || !st.picked.length) return "Not yet";
+    if (st.picked.length === 1) return `Not yet · ${reasonName(st.picked[0])}`;
+    return `Not yet (${st.picked.length})`;
+  }
+  function hideTags() {
+    const t = $("tags");
+    if (t) { t.hidden = true; t.innerHTML = ""; }
+  }
   function draw() {
     const c = card(st.id);
     const s = st.s;
-    $("count").innerHTML = `${UNITS[st.unit]} · set ${st.set + 1} · ${s.i + 1}/${s.q.length}${s.round > 1 ? ' <span class="again">not yet</span>' : ""}`;
+    $("count").innerHTML = `${esc(sessionLabel(st))} · ${s.i + 1}/${s.q.length}${s.round > 1 ? ' <span class="again">again</span>' : ""}`;
     $("bar").style.width = `${Math.round(((s.i + (st.side === "back" ? 1 : 0)) / s.q.length) * 100)}%`;
     $("undo").disabled = mode === "auto" || !s.past.length;   // hands-free has its own ‹ ›
     $("undo").style.visibility = $("undo").disabled ? "hidden" : "";
@@ -322,6 +536,7 @@
 
   const typeBox = (label) => `<form class="answer" id="answer"><input id="typed" type="text" aria-label="${label}" placeholder="${label}" enterkeyhint="go" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false"><button class="main">Check</button></form><button type="button" class="link" data-a="flip">Show answer</button>`;
   function drawFront(c) {
+    hideTags();
     const f = $("face");
     f.className = "face front";
     const ear = `<div class="ear" id="ear">${icon(st.start ? "play" : "sound")}</div>`;
@@ -345,9 +560,17 @@
     const sound = (what, label) => `<button type="button" class="bare" data-a="say" data-say="${what}" aria-label="${label}">${icon("sound")}</button>`;
     let said = "";
     if (st.typed !== null) said = st.ok ? '<p class="said ok">Right</p>' : `<p class="said bad">You typed: ${esc(st.typed)}</p>`;
+    const saved = marks[keyOf(st.id)];
+    let note = "";
+    if (Array.isArray(saved)) {
+      const r = formatReasons(saved);
+      note = `<p class="marknote">Not yet${r ? ` · ${esc(r)}` : ""}</p>`;
+    } else if (saved === 1) {
+      note = `<p class="marknote done">Got it</p>`;
+    }
     const vi = viAll || st.vi;
     $("face").className = "face back";
-    $("face").innerHTML = `${said}<div class="head"><p class="word">${esc(c.w)}</p>${sound("word", "Hear the word")}</div>
+    $("face").innerHTML = `${said}${note}<div class="head"><p class="word">${esc(c.w)}</p>${sound("word", "Hear the word")}</div>
       <div><span class="ipa">${c.ipa ? `/${esc(c.ipa)}/` : ""}</span> <span class="soft">${esc(c.pos)}</span></div>
       <p class="def">${esc(c.def)}</p>
       <div class="line">${sound("long", "Hear the long sentence")}<p class="long">${long}</p></div>
@@ -355,10 +578,15 @@
       <div class="under">${viAll ? `<span class="vi">${esc(c.vi)}</span>` : `<button type="button" data-a="vi">${vi ? `<span class="vi">${esc(c.vi)}</span>` : "Show Vietnamese"}</button>`}
       <a href="${DICT}${ON_WEB ? "" : "index.html"}#q=${encodeURIComponent(c.w)}" target="_blank" rel="noopener">Dictionary</a></div>`;
     if (markNow) mark(markNow);
-    if (mode === "auto") return;
+    if (mode === "auto") { hideTags(); return; }
+    const tags = $("tags");
+    tags.hidden = false;
+    tags.setAttribute("role", "group");
+    tags.setAttribute("aria-label", "Reason for Not yet");
+    tags.innerHTML = C.REASONS.map((r) => `<button type="button" data-a="tag" data-v="${r.id}" aria-pressed="${st.picked.includes(r.id)}">${r.label}</button>`).join("");
     const pick = st.ok === null ? "" : st.ok ? "yes" : "no";
     $("acts").className = "acts";
-    $("acts").innerHTML = `<button type="button" class="no${pick === "no" ? " next" : ""}" data-a="no">Not yet</button><button type="button" class="yes${pick === "yes" ? " next" : ""}" data-a="yes">Got it</button>`;
+    $("acts").innerHTML = `<button type="button" id="noBtn" class="no${pick === "no" ? " next" : ""}" data-a="no">${esc(notYetLabel())}</button><button type="button" class="yes${pick === "yes" ? " next" : ""}" data-a="yes">Got it</button>`;
   }
 
   function flip() {
@@ -372,7 +600,11 @@
   function grade(got) {
     if (!st || st.side !== "back" || mode === "auto") return;
     const before = st.s.round;
-    st.s = C.answer(st.s, got);
+    const k = keyOf(st.id);
+    const res = C.applyMark(marks, k, got, st.picked, before);
+    if (res.changed) { marks = res.marks; saveMarks(); }
+    const meta = { key: k, prev: res.prev, changed: res.changed };
+    st.s = C.answer(st.s, got, meta);
     mark(null);
     Sound.stop();
     newCard();
@@ -407,6 +639,7 @@
     keepAwake(false);
   }
   function drawAutoButtons() {
+    hideTags();
     $("acts").className = "acts auto";
     $("acts").innerHTML = `<button type="button" data-a="aprev" aria-label="Previous card">${icon("back")}</button>
       <button type="button" class="main" data-a="aplay">${icon(playing ? "pause" : "play")}${playing ? "Pause" : "Play"}</button>
@@ -455,8 +688,14 @@
     else {
       const n = nextSet();
       if (!n) { stopAuto(); st.side = "front"; draw(); toast("That was the last set"); return false; }
-      history.replaceState({ ...(history.state || {}) }, "", `#/${UNITS[n.unit]}/${n.set + 1}`);
-      Object.assign(st, { unit: n.unit, set: n.set, s: C.start(setsIn(n.unit)[n.set]) });
+      if (n.kind === "review") {
+        history.replaceState({ ...(history.state || {}) }, "", `#/review/${n.set + 1}`);
+        Object.assign(st, { set: n.set, retry: false, s: C.start(n.sets[n.set]) });
+      } else {
+        history.replaceState({ ...(history.state || {}) }, "", `#/${UNITS[n.unit]}/${n.set + 1}`);
+        const ids = n.sets ? n.sets[n.set] : setsIn(n.unit, st.only)[n.set];
+        Object.assign(st, { unit: n.unit, set: n.set, sets: n.sets || null, retry: false, s: C.start(ids) });
+      }
     }
     newCard();
     return true;
@@ -483,30 +722,64 @@
 
   // ---------- end of a set ----------
   function nextSet() {
-    if (setsIn(st.unit)[st.set + 1]) return { unit: st.unit, set: st.set + 1 };
-    for (let u = st.unit + 1; u < UNITS.length; u++) if (byUnit[only][u].length) return { unit: u, set: 0 };
+    if (st.kind === "review") {
+      if (st.sets && st.sets[st.set + 1]) {
+        return { kind: "review", set: st.set + 1, sets: st.sets, label: `${reviewTitle(st)} · set ${st.set + 2}` };
+      }
+      return null;
+    }
+    if (st.status !== "all") {
+      if (st.sets && st.sets[st.set + 1]) {
+        return { kind: "unit", unit: st.unit, set: st.set + 1, sets: st.sets, label: `${UNITS[st.unit]} · set ${st.set + 2}` };
+      }
+      for (let u = st.unit + 1; u < UNITS.length; u++) {
+        const list = unitIds(u, st.only, st.status, st.reason);
+        if (list.length) return { kind: "unit", unit: u, set: 0, sets: C.setsOf(list), label: `${UNITS[u]} · set 1` };
+      }
+      return null;
+    }
+    if (setsIn(st.unit, st.only)[st.set + 1]) {
+      return { kind: "unit", unit: st.unit, set: st.set + 1, sets: null, label: `${UNITS[st.unit]} · set ${st.set + 2}` };
+    }
+    for (let u = st.unit + 1; u < UNITS.length; u++) {
+      if (byUnit[st.only][u].length) return { kind: "unit", unit: u, set: 0, sets: null, label: `${UNITS[u]} · set 1` };
+    }
     return null;
   }
   function doneView() {
     $("toast").hidden = true;
+    hideTags();
     const s = st.s;
     const missed = C.missed(s);
     const n = nextSet();
-    $("count").textContent = `${UNITS[st.unit]} · set ${st.set + 1}`;
+    $("count").textContent = sessionLabel(st);
     $("bar").style.width = "100%";
     $("undo").style.visibility = s.past.length ? "" : "hidden";
     $("undo").disabled = !s.past.length;
     $("acts").innerHTML = "";
     $("acts").className = "acts";
     $("face").className = "face";
+    let buttons = "";
+    if (missed.length) {
+      buttons = `<button type="button" class="no" data-a="missed">Retry missed (${missed.length})</button>`
+        + (n ? `<button type="button" class="main" data-a="nextset">Next: ${esc(n.label)}</button>` : `<button type="button" class="main" data-a="up">Back to list</button>`);
+    } else {
+      buttons = (n ? `<button type="button" class="main" data-a="nextset">Next: ${esc(n.label)}</button>` : `<button type="button" class="main" data-a="up">Back to list</button>`)
+        + `<button type="button" data-a="sameset">Study this set again</button>`;
+    }
+    const items = s.ids.map((id) => {
+      const m = marks[keyOf(id)];
+      const r = Array.isArray(m) ? formatReasons(m) : "";
+      const ipa = CARDS[id][1] ? `/${esc(CARDS[id][1])}/` : "";
+      const miss = s.first[id] === 0;
+      return `<li${miss ? ' class="miss"' : ""}><button type="button" data-a="hearid" data-v="${id}"><i aria-hidden="true"></i><span class="dl-w"><b>${esc(CARDS[id][0])}</b>${ipa ? ` <small class="ipa">${ipa}</small>` : ""}${r ? `<small class="dl-tag">${esc(r)}</small>` : ""}</span><span class="dl-def">${esc(CARDS[id][3])}</span></button></li>`;
+    }).join("");
     $("face").innerHTML = `<h2>Set finished</h2><p class="soft" style="margin:4px 0 14px">${s.ids.length - missed.length} of ${s.ids.length} on the first try</p>
-      <div class="stack">${n ? `<button type="button" class="main" data-a="nextset">Next: ${UNITS[n.unit]} · set ${n.set + 1}</button>` : ""}
-      ${missed.length ? `<button type="button" data-a="missed">Only the ${missed.length} I missed</button>` : ""}
-      <button type="button" data-a="sameset">Same set again, mixed</button></div>
-      <ul class="donelist">${s.ids.map((id) => `<li${s.first[id] === 0 ? ' class="miss"' : ""}><button type="button" data-a="hearid" data-v="${id}"><i aria-hidden="true"></i><b>${esc(CARDS[id][0])}</b><span>${esc(CARDS[id][3])}</span></button></li>`).join("")}</ul>`;
+      <div class="stack">${buttons}</div>
+      <ul class="donelist">${items}</ul>`;
     $("face").scrollTop = 0;
   }
-  function restart(ids) { st.s = C.start(ids); newCard(); if (mode === "auto") playAuto(); }
+  function restart(ids, retry = false) { st.retry = retry; st.s = C.start(ids); newCard(); if (mode === "auto") playAuto(); }
 
   // ---------- taps ----------
   function setMode(m) {
@@ -538,22 +811,85 @@
     modes: openModes, settings: openSettings,
     mode: (v) => setMode(v),
     only: (v) => { only = v; store.set("only", v); const y = scrollY; render(); scrollTo(0, y); },
+    status: (v) => { statusFilter = v; store.set("status", v); const y = scrollY; render(); scrollTo(0, y); },
+    reason: (v) => { reasonFilter = v; store.set("reason", v); const y = scrollY; render(); scrollTo(0, y); },
     unit: (v) => go("#/" + UNITS[v]),
-    set: (v) => go(`#/${UNITS[route().unit]}/${+v + 1}`),
-    continue: () => { const s = resume(); if (!s) return; only = s.only; store.set("only", only); go(`#/${UNITS[s.unit]}/${s.set + 1}`); },
+    set: (v) => {
+      const unit = route().unit;
+      const k = +v;
+      const old = resume();
+      const same = old && old.kind === "unit" && old.unit === unit && old.set === k && old.only === only && old.status === statusFilter && !old.retry && !old.s.done && (statusFilter !== "notyet" || old.reason === reasonFilter);
+      if (same) pendingResume = true;
+      else if (statusFilter !== "all") {
+        pendingQueue = { kind: "unit", unit, only, status: statusFilter, reason: reasonFilter, sets: C.setsOf(unitIds(unit, only, statusFilter, reasonFilter)) };
+      }
+      go(`#/${UNITS[unit]}/${k + 1}`);
+    },
+    studyall: () => {
+      const sets = C.setsOf(scopeIds(only, "notyet", reasonFilter));
+      if (!sets.length) return;
+      pendingQueue = { kind: "review", only, status: "notyet", reason: reasonFilter, sets };
+      go("#/review/1");
+    },
+    reviewlist: () => go("#/review"),
+    rset: (v) => {
+      const k = +v;
+      const old = resume();
+      const same = old && old.kind === "review" && old.set === k && old.only === only && old.reason === reasonFilter && !old.retry && !old.s.done;
+      if (same) { pendingResume = true; go(`#/review/${k + 1}`); return; }
+      const sets = C.setsOf(scopeIds(only, "notyet", reasonFilter));
+      if (!sets[k]) return;
+      pendingQueue = { kind: "review", only, status: "notyet", reason: reasonFilter, sets };
+      go(`#/review/${k + 1}`);
+    },
+    continue: () => {
+      const s = resume();
+      if (!s) return;
+      only = s.only;
+      store.set("only", only);
+      pendingResume = true;
+      go(s.kind === "review" ? `#/review/${s.set + 1}` : `#/${UNITS[s.unit]}/${s.set + 1}`);
+    },
     again: () => playFront(),
     wordonly: async () => { earOn(false); await Sound.word(st.id); },
     sentence: () => Sound.sentence(card(st.id).long),
     hint: () => { st.hint = !st.hint; const v = $("typed") ? $("typed").value : ""; const on = $("ear").classList.contains("on"); drawFront(card(st.id)); earOn(on); if ($("typed")) $("typed").value = v; },
     vi: () => { st.vi = !st.vi; const v = $("typed") ? $("typed").value : null; draw(); if (v !== null && $("typed")) $("typed").value = v; },
     say: (_, t) => say(t.dataset.say),
+    tag: (v, t) => {
+      if (!st || st.side !== "back") return;
+      const has = st.picked.includes(v);
+      st.picked = C.normReasons(has ? st.picked.filter((x) => x !== v) : st.picked.concat(v));
+      t.setAttribute("aria-pressed", String(!has));
+      if ($("noBtn")) $("noBtn").textContent = notYetLabel();
+    },
     yes: () => grade(true), no: () => grade(false),
-    undo: () => { Sound.stop(); mark(null); st.s = C.undo(st.s); newCard(); },
+    undo: () => {
+      Sound.stop();
+      mark(null);
+      const meta = C.lastMeta(st.s);
+      if (meta && meta.changed) { marks = C.restoreMark(marks, meta.key, meta.prev); saveMarks(); }
+      st.s = C.undo(st.s);
+      newCard();
+    },
     aplay: () => { if (playing) { stopAuto(); Sound.stop(); mark(null); if (st.side === "front") draw(); else drawAutoButtons(); } else playAuto(); },
     aprev: () => autoMove(-1), anext: () => autoMove(1),
-    nextset: () => { const n = nextSet(); if (n) replace(`#/${UNITS[n.unit]}/${n.set + 1}`); },
-    missed: () => restart(C.shuffle(C.missed(st.s))),
-    sameset: () => restart(C.shuffle(setsIn(st.unit)[st.set])),
+    nextset: () => {
+      const n = nextSet();
+      if (!n) return;
+      if (n.kind === "review") {
+        pendingQueue = { kind: "review", only: st.only, status: st.status, reason: st.reason, sets: n.sets };
+        replace(`#/review/${n.set + 1}`);
+      } else {
+        if (n.sets) pendingQueue = { kind: "unit", unit: n.unit, only: st.only, status: st.status, reason: st.reason, sets: n.sets };
+        replace(`#/${UNITS[n.unit]}/${n.set + 1}`);
+      }
+    },
+    missed: () => restart(C.shuffle(C.missed(st.s)), true),
+    sameset: () => {
+      const base = st.sets ? st.sets[st.set] : setsIn(st.unit, st.only)[st.set];
+      restart(C.shuffle(base || st.s.ids), false);
+    },
     hearid: (v) => Sound.word(+v),
   };
   document.addEventListener("click", (ev) => {

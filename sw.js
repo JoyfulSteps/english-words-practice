@@ -1,5 +1,5 @@
-// Offline support. baee5d3713 is filled in by build.py, so each build refreshes the cached files.
-const BUILD = "baee5d3713";
+// Offline support. f8a68fd51d is filled in by build.py, so each build refreshes the cached files.
+const BUILD = "f8a68fd51d";
 const APP_CACHE = "words-app-" + BUILD;
 const APP_FILES = ["./", "index.html", "app.css", "core.js", "data.js", "app.js", "manifest.webmanifest", "icon.svg", "icon-192.png", "icon-512.png"];
 
