@@ -36,6 +36,13 @@
   let size = store.get("size", 17);
   let gap = store.get("gap", 3);
   let atEnd = store.get("atEnd", "next");
+  // Flashcards: what plays by itself, and what the back shows. Hands-free has its own order and ignores these.
+  let frontPlay = store.get("frontPlay", {});       // { mode: true | false }: each way to study keeps its own choice
+  let backWord = store.get("backWord", true);
+  let backLong = store.get("backLong", true);
+  let hideIpa = store.get("hideIpa", true);
+  let quickBack = store.get("quickBack", true);
+  const frontOn = () => frontPlay[mode] ?? hears();   // "See the word" stays quiet until asked
   // The dictionary lives on the same site, so the voice and speed picked there are the starting point here.
   let rate = store.get("rate", read("dict.rate") || 1);
   let voiceName = store.get("voice", read("dict.voice") || null);
@@ -55,6 +62,7 @@
   let toastTimer = 0;
   function toast(msg) {
     $("toast").textContent = msg;
+    $("toast").classList.toggle("up", !!st);   // on a card: at the top, away from the buttons
     $("toast").hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { $("toast").hidden = true; }, 2600);
@@ -382,7 +390,7 @@
       <button type="button" class="rate" data-a="settings" aria-label="Speed and settings" id="rateChip"></button></div>
       <div class="bar"><i id="bar"></i></div>
       <button type="button" class="modebtn" data-a="modes" id="modeBtn"></button>
-      <div id="face" class="face"></div><div id="tags" class="tags" hidden></div><div id="acts" class="acts"></div></div>`;
+      <div id="face" class="face"></div><div id="tags" class="tags" hidden></div><div id="quick" class="quick" hidden></div><div id="acts" class="acts"></div></div>`;
     showChips();
     newCard();
     if (mode === "auto" && touched) playAuto();
@@ -467,33 +475,42 @@
     if (st.s.done) { doneView(); return; }
     const id = C.now(st.s);
     const prevMark = marks[keyOf(id)];
-    Object.assign(st, { id, side: "front", hint: false, vi: false, typed: null, ok: null, start: !touched, picked: Array.isArray(prevMark) ? prevMark.slice() : [] });
+    Object.assign(st, { id, side: "front", hint: false, vi: false, ipa: !hideIpa, typed: null, ok: null, start: !touched && hears(), picked: Array.isArray(prevMark) ? prevMark.slice() : [] });
+    turnedAt = performance.now();
     const q = st.s.q;
     for (const k of [st.s.i + 1, 0]) if (q[k] !== undefined) { wordFile(st.id).then(() => wordFile(q[k])); break; }   // the next word is ready before it is needed
     draw();
-    if (!st.start && mode !== "auto") playFront();
+    if (!st.start && mode !== "auto" && frontOn()) playFront();
   }
+  let turnedAt = 0;   // Flip sits where "Got it" comes next, so a bouncing tap must not count twice
+  const TURNS = new Set(["flip", "yes", "no"]);
+  const bounced = (a) => TURNS.has(a) && performance.now() - turnedAt < 250;
   const hears = () => mode === "listen" || mode === "type" || mode === "auto";
   function earOn(on) { const e = $("ear"); if (e) e.classList.toggle("on", on); }
 
   async function playFront() {
-    if (!hears()) return;
+    if (!hears() && mode !== "read") return;
     const turn = st;
     const id = st.id;
     earOn(true);
-    const r = await Sound.sentence(card(id).long);
+    const r = await (mode === "read" ? Sound.word(id) : Sound.sentence(card(id).long));
     if (st !== turn || st.id !== id || st.side !== "front") return;
     if (r !== "stopped") earOn(false);
-    if (r === "blocked") { st.start = true; draw(); }
-    if (r === "failed") toast("This device couldn't read the sentence. Try another voice in Settings.");
+    if (r === "blocked" && hears()) { st.start = true; draw(); }
+    if (r === "failed" && hears()) toast("This device couldn't read the sentence. Try another voice in Settings.");
   }
   async function playBack() {
     const id = st.id;
     const here = () => st && st.id === id && st.side === "back";
-    mark("word");
-    if (await Sound.word(id) !== "ended" || !here()) { mark(null); return; }
-    await wait(350);
-    if (!here() || markNow !== "word") return;
+    if (backWord) {
+      mark("word");
+      const r = await Sound.word(id);
+      if (r === "stopped") return;   // whoever stopped it has set the marks
+      if (r !== "ended" || !here() || !backLong) { mark(null); return; }
+      await wait(350);
+      if (!here() || markNow !== "word") return;
+    }
+    if (!backLong) return;
     mark("long");
     await Sound.sentence(card(id).long);
     if (here() && markNow === "long") mark(null);
@@ -519,8 +536,13 @@
     return `Not yet (${st.picked.length})`;
   }
   function hideTags() {
-    const t = $("tags");
-    if (t) { t.hidden = true; t.innerHTML = ""; }
+    for (const id of ["tags", "quick"]) { const t = $(id); if (t) { t.hidden = true; t.innerHTML = ""; } }
+  }
+  // The row right above the big buttons, so the thumb stays where it is. Same places on both sides: the word on the left, settings on the right.
+  const quickBtn = (a, text, more = "") => `<button type="button" data-a="${a}"${more}>${text}</button>`;
+  function quickRow(buttons) {
+    $("quick").hidden = false;
+    $("quick").innerHTML = buttons + quickBtn("settings", icon("gear"), ' class="set" aria-label="Settings"');
   }
   function draw() {
     const c = card(st.id);
@@ -546,10 +568,13 @@
     else if (mode === "type") f.innerHTML = `${ear}${st.start ? '<div class="soft">Tap to start</div>' : ""}${hint}${typeBox("The word you heard")}`;
     else if (mode === "read") f.innerHTML = `<p class="word">${esc(c.w)}</p><div class="soft">${esc(c.pos)}</div><div class="soft">Say it, then tap to flip</div>`;
     else f.innerHTML = `<p class="meaning">${esc(c.def)}</p><div class="soft">${esc(c.pos)}</div>${viAll || st.vi ? `<div class="vi">${esc(c.vi)}</div>` : ""}${typeBox("Type it, or just think")}`;
-    const b = (a, text, more = "") => `<button type="button" data-a="${a}"${more}>${text}</button>`;
-    if (mode === "listen" || mode === "type") $("acts").innerHTML = b("again", "Again") + b("wordonly", "Only the word") + b("hint", st.hint ? "Hide meaning" : "Meaning");
-    else if (mode === "read") $("acts").innerHTML = b("wordonly", "Hear it") + b("sentence", "Hear a sentence");
-    else if (mode === "meaning") $("acts").innerHTML = viAll ? b("flip", "Flip") : b("vi", st.vi ? "Hide Vietnamese" : "Show Vietnamese") + b("flip", "Flip");
+    const b = quickBtn;
+    const listening = b("again", "Again") + b("wordonly", "Only the word") + b("hint", st.hint ? "Hide meaning" : "Meaning");
+    if (mode === "type") $("acts").innerHTML = listening;
+    else if (mode === "listen" || mode === "read") {
+      quickRow(mode === "listen" ? listening : b("wordonly", icon("sound") + "Word") + b("sentence", icon("sound") + "Sentence"));
+      $("acts").innerHTML = b("flip", "Flip", ' class="main"');
+    } else if (mode === "meaning") $("acts").innerHTML = viAll ? b("flip", "Flip") : b("vi", st.vi ? "Hide Vietnamese" : "Show Vietnamese") + b("flip", "Flip");
     $("acts").className = "acts";
     if (mode === "type" && !st.start) $("typed").focus({ preventScroll: true });
   }
@@ -571,7 +596,7 @@
     const vi = viAll || st.vi;
     $("face").className = "face back";
     $("face").innerHTML = `${said}${note}<div class="head"><p class="word">${esc(c.w)}</p>${sound("word", "Hear the word")}</div>
-      <div><span class="ipa">${c.ipa ? `/${esc(c.ipa)}/` : ""}</span> <span class="soft">${esc(c.pos)}</span></div>
+      <div class="sub">${!c.ipa ? "" : st.ipa || mode === "auto" ? `<span class="ipa">/${esc(c.ipa)}/</span>` : '<button type="button" class="ipa cover" data-a="ipa" aria-label="Show IPA">/ ••••• /</button>'} <span class="soft">${esc(c.pos)}</span></div>
       <p class="def">${esc(c.def)}</p>
       <div class="line">${sound("long", "Hear the long sentence")}<p class="long">${long}</p></div>
       ${c.ex ? `<div class="line">${sound("ex", "Hear the short sentence")}<p class="short">${esc(c.ex)}</p></div>` : ""}
@@ -584,6 +609,11 @@
     tags.setAttribute("role", "group");
     tags.setAttribute("aria-label", "Reason for Not yet");
     tags.innerHTML = C.REASONS.map((r) => `<button type="button" data-a="tag" data-v="${r.id}" aria-pressed="${st.picked.includes(r.id)}">${r.label}</button>`).join("");
+    if (quickBack) {
+      quickRow(quickBtn("replay", icon("sound") + "Word", ' data-say="word" aria-label="Play the word again"')
+        + quickBtn("ipa", icon(st.ipa ? "eyeoff" : "eye") + "IPA", ` aria-label="${st.ipa ? "Hide" : "Show"} IPA"${c.ipa ? "" : " disabled"}`));
+      if (markNow) mark(markNow);
+    } else $("quick").hidden = true;
     const pick = st.ok === null ? "" : st.ok ? "yes" : "no";
     $("acts").className = "acts";
     $("acts").innerHTML = `<button type="button" id="noBtn" class="no${pick === "no" ? " next" : ""}" data-a="no">${esc(notYetLabel())}</button><button type="button" class="yes${pick === "yes" ? " next" : ""}" data-a="yes">Got it</button>`;
@@ -592,7 +622,10 @@
   function flip() {
     if (!st || st.side === "back" || st.s.done) return;
     st.side = "back";
+    st.start = false;
+    turnedAt = performance.now();
     if (document.activeElement && document.activeElement.id === "typed") document.activeElement.blur();
+    Sound.stop();
     mark(null);
     draw();
     playBack();
@@ -856,6 +889,8 @@
     hint: () => { st.hint = !st.hint; const v = $("typed") ? $("typed").value : ""; const on = $("ear").classList.contains("on"); drawFront(card(st.id)); earOn(on); if ($("typed")) $("typed").value = v; },
     vi: () => { st.vi = !st.vi; const v = $("typed") ? $("typed").value : null; draw(); if (v !== null && $("typed")) $("typed").value = v; },
     say: (_, t) => say(t.dataset.say),
+    replay: () => { mark(null); say("word"); },
+    ipa: () => { if (!st || st.side !== "back") return; st.ipa = !st.ipa; const y = $("face").scrollTop; draw(); $("face").scrollTop = y; },
     tag: (v, t) => {
       if (!st || st.side !== "back") return;
       const has = st.picked.includes(v);
@@ -895,7 +930,7 @@
   document.addEventListener("click", (ev) => {
     if (ev.target.tagName === "DIALOG") { ev.target.close(); return; }
     const t = ev.target.closest("[data-a]");
-    if (t) { ACT[t.dataset.a]?.(t.dataset.v, t); return; }
+    if (t) { if (!bounced(t.dataset.a)) ACT[t.dataset.a]?.(t.dataset.v, t); return; }
     if (!st || st.s.done || st.side !== "front" || !ev.target.closest("#face") || ev.target.closest("form, a, button, input")) return;
     if (st.start) { st.start = false; draw(); if (mode === "auto") playAuto(); else playFront(); return; }
     if (mode === "auto") return;
@@ -904,7 +939,7 @@
     flip();
   });
   document.addEventListener("submit", (ev) => { if (ev.target.id === "answer") { ev.preventDefault(); check(); } });
-  // On a computer: Space or Enter flips, 1 / 2 grade, R plays again, W the word, M the meaning, Z the card before.
+  // On a computer: Space or Enter flips, 1 / 2 grade, R plays again, W the word, I the IPA, M the meaning, Z the card before.
   document.addEventListener("keydown", (ev) => {
     if (!st || ev.ctrlKey || ev.metaKey || ev.altKey || document.querySelector("dialog[open]") || /^(INPUT|SELECT|TEXTAREA)$/.test(ev.target.tagName)) return;
     const k = ev.key.toLowerCase();
@@ -925,6 +960,7 @@
     else if ((k === " " || k === "enter") && st.ok !== null) hit(() => grade(st.ok));
     else if (k === "r") hit(() => { mark(null); say("long"); });
     else if (k === "w") hit(() => { mark(null); say("word"); });
+    else if (k === "i") hit(ACT.ipa);
     else if (k === "v") hit(ACT.vi);
   });
 
@@ -936,6 +972,14 @@
     $("gap").value = String(gap);
     $("atEnd").value = atEnd;
     $("setVi").checked = viAll;
+    $("frontRow").hidden = mode === "auto" || mode === "meaning";   // hands-free always plays; a sound would give the word away
+    $("frontWhat").textContent = mode === "read" ? "auto-play the word" : "auto-play the sentence";
+    $("frontMode").textContent = `Only in “${MODES[mode][0]}”`;
+    $("setFront").checked = frontOn();
+    $("setBackWord").checked = backWord;
+    $("setBackLong").checked = backLong;
+    $("setHideIpa").checked = hideIpa;
+    $("setQuick").checked = quickBack;
   }
   function fillVoices() {
     const list = voices();
@@ -951,9 +995,15 @@
   $("gap").addEventListener("change", (ev) => { gap = +ev.target.value; store.set("gap", gap); });
   $("atEnd").addEventListener("change", (ev) => { atEnd = ev.target.value; store.set("atEnd", atEnd); });
   $("setVi").addEventListener("change", (ev) => { viAll = ev.target.checked; store.set("vi", viAll); if (st && !st.s.done) draw(); });
+  const onBack = () => st && !st.s.done && st.side === "back" && mode !== "auto";
+  $("setFront").addEventListener("change", (ev) => { frontPlay = { ...frontPlay, [mode]: ev.target.checked }; store.set("frontPlay", frontPlay); });
+  $("setBackWord").addEventListener("change", (ev) => { backWord = ev.target.checked; store.set("backWord", backWord); });
+  $("setBackLong").addEventListener("change", (ev) => { backLong = ev.target.checked; store.set("backLong", backLong); });
+  $("setHideIpa").addEventListener("change", (ev) => { hideIpa = ev.target.checked; store.set("hideIpa", hideIpa); if (st) st.ipa = !hideIpa; if (onBack()) draw(); });
+  $("setQuick").addEventListener("change", (ev) => { quickBack = ev.target.checked; store.set("quickBack", quickBack); if (onBack()) draw(); });
   $("sizeUp").addEventListener("click", () => { size = Math.min(24, size + 1); store.set("size", size); applySize(); });
   $("sizeDown").addEventListener("click", () => { size = Math.max(14, size - 1); store.set("size", size); applySize(); });
-  $("settings").addEventListener("close", () => Sound.stop());
+  $("settings").addEventListener("close", () => { Sound.stop(); mark(null); earOn(false); });
 
   // Word audio: how much is already on this device, and a way to save the rest
   const names = [...new Set(CARDS.map((c) => c[8]))];
